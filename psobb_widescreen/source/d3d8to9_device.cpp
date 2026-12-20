@@ -30,21 +30,7 @@ Direct3DDevice8::Direct3DDevice8(Direct3D8 *d3d, IDirect3DDevice9 *ProxyInterfac
 
 	ProxyInterface->GetDeviceCaps(&devCaps);
 
-	ProxyInterface->CreateTexture(PresentParams->BackBufferWidth, PresentParams->BackBufferHeight, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &rgbaBuffer1Tex, NULL);
-	rgbaBuffer1Tex->GetSurfaceLevel(0, &rgbaBuffer1Surf);
-	ProxyInterface->CreateDepthStencilSurface(PresentParams->BackBufferWidth, PresentParams->BackBufferHeight, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, FALSE, &depthStencilSurf, NULL);
-	ProxyInterface->CreateStateBlock(D3DSBT_ALL, &prevStateBlock);
-
-	depthTexture = new DepthTexture(d3d->GetProxyInterface());
-	if (depthTexture->isSupported()) {
-		depthTexture->createTexture(ProxyInterface, PresentParams->BackBufferWidth, PresentParams->BackBufferHeight);
-		ssao = new SSAO(ProxyInterface, PresentParams->BackBufferWidth, PresentParams->BackBufferHeight, depthTexture->isRAWZ());
-		dof = new DOF(ProxyInterface, PresentParams->BackBufferWidth, PresentParams->BackBufferHeight, depthTexture->isRAWZ());
-	}
-
-	smaa = new SMAA(ProxyInterface, PresentParams->BackBufferWidth, PresentParams->BackBufferHeight, SMAA::PRESET_HIGH);
-	tonemap = new HDRToneMap(ProxyInterface, PresentParams->BackBufferWidth, PresentParams->BackBufferHeight);
-	celshader = new CelShader(ProxyInterface, PresentParams->BackBufferWidth, PresentParams->BackBufferHeight);
+	CreatePostFxResources(PresentParams->BackBufferWidth, PresentParams->BackBufferHeight);
 
 	if (MSAA != D3DMULTISAMPLE_NONE) {
 		ProxyInterface->SetRenderState(D3DRS_MULTISAMPLEANTIALIAS, TRUE);
@@ -56,6 +42,7 @@ Direct3DDevice8::Direct3DDevice8(Direct3D8 *d3d, IDirect3DDevice9 *ProxyInterfac
 }
 Direct3DDevice8::~Direct3DDevice8()
 {
+	ReleasePostFxResources();
 	delete ProxyAddressLookupTable;
 }
 
@@ -115,19 +102,11 @@ ULONG STDMETHODCALLTYPE Direct3DDevice8::Release()
 	// Release device reference
 	LastRefCount = ProxyInterface->Release();
 
-	SAFE_RELEASE(rgbaBuffer1Surf);
-	SAFE_RELEASE(rgbaBuffer1Tex);
-	SAFE_RELEASE(depthStencilSurf);
-	SAFE_RELEASE(prevStateBlock);
-	SAFE_DELETE(smaa);
-	SAFE_DELETE(ssao);
-	SAFE_DELETE(tonemap);
-	SAFE_DELETE(celshader);
-	SAFE_DELETE(dof);
-	SAFE_DELETE(depthTexture);
-
 	if (LastRefCount == 0)
+	{
+		ReleasePostFxResources();
 		delete this;
+	}
 
 	return LastRefCount;
 }
@@ -270,38 +249,16 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::Reset(D3DPRESENT_PARAMETERS8 *pPresen
 	PresentParams.MultiSampleQuality = (MSQuality != 0 && PresentParams.MultiSampleType != D3DMULTISAMPLE_NONE) ? MSQuality - 1 : 0;
 	MSAA = PresentParams.MultiSampleType;
 
-	HRESULT hr = ProxyInterface->Reset(&PresentParams);
+	// Release all D3DPOOL_DEFAULT post-FX resources BEFORE IDirect3DDevice9::Reset.
+	ReleasePostFxResources();
 
-	SAFE_RELEASE(rgbaBuffer1Surf);
-	SAFE_RELEASE(rgbaBuffer1Tex);
-	SAFE_RELEASE(depthStencilSurf);
-	SAFE_RELEASE(prevStateBlock);
-	SAFE_DELETE(smaa);
-	SAFE_DELETE(ssao);
-	SAFE_DELETE(tonemap);
-	SAFE_DELETE(celshader);
-	SAFE_DELETE(dof);
-	SAFE_DELETE(depthTexture);
+	HRESULT hr = ProxyInterface->Reset(&PresentParams);
 
 	if (SUCCEEDED(hr))
 	{
 		ProxyInterface->GetDeviceCaps(&devCaps);
 
-		ProxyInterface->CreateTexture(PresentParams.BackBufferWidth, PresentParams.BackBufferHeight, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &rgbaBuffer1Tex, NULL);
-		rgbaBuffer1Tex->GetSurfaceLevel(0, &rgbaBuffer1Surf);
-		ProxyInterface->CreateDepthStencilSurface(PresentParams.BackBufferWidth, PresentParams.BackBufferHeight, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, FALSE, &depthStencilSurf, NULL);
-		ProxyInterface->CreateStateBlock(D3DSBT_ALL, &prevStateBlock);
-
-		depthTexture = new DepthTexture(D3D->GetProxyInterface());
-		if (depthTexture->isSupported()) {
-			depthTexture->createTexture(ProxyInterface, PresentParams.BackBufferWidth, PresentParams.BackBufferHeight);
-			ssao = new SSAO(ProxyInterface, PresentParams.BackBufferWidth, PresentParams.BackBufferHeight, depthTexture->isRAWZ());
-			dof = new DOF(ProxyInterface, PresentParams.BackBufferWidth, PresentParams.BackBufferHeight, depthTexture->isRAWZ());
-		}
-
-		smaa = new SMAA(ProxyInterface, PresentParams.BackBufferWidth, PresentParams.BackBufferHeight, SMAA::PRESET_HIGH);
-		tonemap = new HDRToneMap(ProxyInterface, PresentParams.BackBufferWidth, PresentParams.BackBufferHeight);
-		celshader = new CelShader(ProxyInterface, PresentParams.BackBufferWidth, PresentParams.BackBufferHeight);
+		CreatePostFxResources(PresentParams.BackBufferWidth, PresentParams.BackBufferHeight);
 
 		if (MSAA != D3DMULTISAMPLE_NONE) {
 			ProxyInterface->SetRenderState(D3DRS_MULTISAMPLEANTIALIAS, TRUE);
@@ -710,8 +667,17 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetRenderTarget(IDirect3DSurface8 *pR
 			pMainRenderTarget = pRenderTargetImpl->GetProxyInterface();
 		}
 
-		if (nrts >= 2 && nrts == mrts) {
-			if (depthTexture->isSupported()) {
+		const bool needDepthPass = (g_bSSAO && ssao != nullptr) || (g_bDOF && dof != nullptr);
+		const bool depthReady = depthTexture != nullptr && depthTexture->isSupported() && pMainDepthStencilSurf != nullptr;
+		const bool anyPostFx =
+			(g_bSMAA && smaa != nullptr) ||
+			(g_bSSAO && ssao != nullptr && depthReady) ||
+			(g_bCelShader && celshader != nullptr) ||
+			(g_bDOF && dof != nullptr && depthReady) ||
+			(g_bHDR && tonemap != nullptr);
+
+		if (nrts >= 2 && nrts == mrts && anyPostFx && pMainRenderTarget != nullptr && rgbaBuffer1Tex != nullptr && rgbaBuffer1Surf != nullptr && prevStateBlock != nullptr) {
+			if (needDepthPass && depthReady) {
 				depthTexture->resolveDepth(ProxyInterface, pMainDepthStencilSurf);
 			}
 
@@ -725,32 +691,32 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetRenderTarget(IDirect3DSurface8 *pR
 			ProxyInterface->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
 
 			// SMAA
-			if (g_bSMAA) {
+			if (g_bSMAA && smaa != nullptr) {
 				ProxyInterface->StretchRect(pMainRenderTarget, NULL, rgbaBuffer1Surf, NULL, D3DTEXF_NONE);
 				ProxyInterface->Clear(0, NULL, D3DCLEAR_STENCIL, D3DCOLOR_ARGB(0, 0, 0, 0), 1.0f, 0);
 				smaa->go(rgbaBuffer1Tex, rgbaBuffer1Tex, pMainRenderTarget, SMAA::INPUT_COLOR);
 			}
 
 			// SSAO
-			if (g_bSSAO && depthTexture->isSupported()) {
+			if (g_bSSAO && ssao != nullptr && depthReady) {
 				ProxyInterface->StretchRect(pMainRenderTarget, NULL, rgbaBuffer1Surf, NULL, D3DTEXF_NONE);
 				ssao->go(rgbaBuffer1Tex, depthTexture->getTexture(), pMainRenderTarget);
 			}
 
 			// CelShader
-			if (g_bCelShader) {
+			if (g_bCelShader && celshader != nullptr) {
 				ProxyInterface->StretchRect(pMainRenderTarget, NULL, rgbaBuffer1Surf, NULL, D3DTEXF_NONE);
 				celshader->go(rgbaBuffer1Tex, pMainRenderTarget);
 			}
 
 			// DOF
-			if (g_bDOF && depthTexture->isSupported()) {
+			if (g_bDOF && dof != nullptr && depthReady) {
 				ProxyInterface->StretchRect(pMainRenderTarget, NULL, rgbaBuffer1Surf, NULL, D3DTEXF_NONE);
 				dof->go(rgbaBuffer1Tex, depthTexture->getTexture(), pMainRenderTarget);
 			}
 
 			// HDR ToneMap
-			if (g_bHDR) {
+			if (g_bHDR && tonemap != nullptr) {
 				ProxyInterface->StretchRect(pMainRenderTarget, NULL, rgbaBuffer1Surf, NULL, D3DTEXF_NONE);
 				tonemap->go(rgbaBuffer1Tex, pMainRenderTarget);
 			}
@@ -2494,13 +2460,80 @@ void Direct3DDevice8::ReleaseShadersAndStateBlocks()
 	}
 }
 
+void Direct3DDevice8::CreatePostFxResources(UINT width, UINT height)
+{
+	const bool anyPostFx = g_bSMAA || g_bSSAO || g_bCelShader || g_bDOF || g_bHDR;
+	if (!anyPostFx)
+		return;
+
+	if (SUCCEEDED(ProxyInterface->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &rgbaBuffer1Tex, NULL)) && rgbaBuffer1Tex != nullptr)
+	{
+		if (FAILED(rgbaBuffer1Tex->GetSurfaceLevel(0, &rgbaBuffer1Surf)))
+		{
+			SAFE_RELEASE(rgbaBuffer1Tex);
+			return;
+		}
+	}
+	else
+	{
+		rgbaBuffer1Tex = nullptr;
+		rgbaBuffer1Surf = nullptr;
+		return;
+	}
+
+	if (FAILED(ProxyInterface->CreateDepthStencilSurface(width, height, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, FALSE, &depthStencilSurf, NULL)))
+		depthStencilSurf = nullptr;
+
+	if (FAILED(ProxyInterface->CreateStateBlock(D3DSBT_ALL, &prevStateBlock)) || prevStateBlock == nullptr)
+	{
+		ReleasePostFxResources();
+		return;
+	}
+
+	if (g_bSSAO || g_bDOF)
+	{
+		depthTexture = new DepthTexture(D3D->GetProxyInterface());
+		if (depthTexture->isSupported())
+		{
+			depthTexture->createTexture(ProxyInterface, width, height);
+			if (g_bSSAO)
+				ssao = new SSAO(ProxyInterface, width, height, depthTexture->isRAWZ());
+			if (g_bDOF)
+				dof = new DOF(ProxyInterface, width, height, depthTexture->isRAWZ());
+		}
+	}
+
+	if (g_bSMAA)
+		smaa = new SMAA(ProxyInterface, width, height, SMAA::PRESET_HIGH);
+	if (g_bHDR)
+		tonemap = new HDRToneMap(ProxyInterface, width, height);
+	if (g_bCelShader)
+		celshader = new CelShader(ProxyInterface, width, height);
+}
+
+void Direct3DDevice8::ReleasePostFxResources()
+{
+	SAFE_RELEASE(rgbaBuffer1Surf);
+	SAFE_RELEASE(rgbaBuffer1Tex);
+	SAFE_RELEASE(depthStencilSurf);
+	SAFE_RELEASE(prevStateBlock);
+	SAFE_DELETE(smaa);
+	SAFE_DELETE(ssao);
+	SAFE_DELETE(tonemap);
+	SAFE_DELETE(celshader);
+	SAFE_DELETE(dof);
+	SAFE_DELETE(depthTexture);
+}
+
 void Direct3DDevice8::StoreRenderState() {
-	prevStateBlock->Capture();
+	if (prevStateBlock != nullptr)
+		prevStateBlock->Capture();
 	prevVDecl = NULL;
 	prevDepthStencilSurf = NULL;
 	GetProxyInterface()->GetVertexDeclaration(&prevVDecl);
 	GetProxyInterface()->GetDepthStencilSurface(&prevDepthStencilSurf);
-	GetProxyInterface()->SetDepthStencilSurface(depthStencilSurf);
+	if (depthStencilSurf != nullptr)
+		GetProxyInterface()->SetDepthStencilSurface(depthStencilSurf);
 }
 
 void Direct3DDevice8::RestoreRenderState() {
@@ -2512,7 +2545,8 @@ void Direct3DDevice8::RestoreRenderState() {
 	if(prevDepthStencilSurf) {
 		prevDepthStencilSurf->Release();
 	}
-	prevStateBlock->Apply();
+	if (prevStateBlock != nullptr)
+		prevStateBlock->Apply();
 }
 
 // static methods

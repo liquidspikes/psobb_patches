@@ -187,6 +187,8 @@ public:
 private:
 	void ApplyClipPlanes();
 	void ReleaseShadersAndStateBlocks();
+	void CreatePostFxResources(UINT width, UINT height);
+	void ReleasePostFxResources();
 	void StoreRenderState();
 	void RestoreRenderState();
 	static IDirect3DTexture9* Direct3DDevice8::GetSurfaceTexture(IDirect3DSurface9* pSurface);
@@ -222,16 +224,16 @@ private:
 
 	unsigned int nrts = 0;
 	unsigned int mrts = 0;
-	IDirect3DVertexDeclaration9* prevVDecl;
-	IDirect3DSurface9* prevDepthStencilSurf;
-	IDirect3DStateBlock9* prevStateBlock;
-	IDirect3DTexture9* rgbaBuffer1Tex;
-	IDirect3DSurface9* rgbaBuffer1Surf;
-	IDirect3DTexture9* rgbaBuffer2Tex;
-	IDirect3DSurface9* rgbaBuffer2Surf;
-	IDirect3DTexture9* depthBuffer1Tex;
-	IDirect3DSurface9* depthBuffer1Surf;
-	IDirect3DSurface9* depthStencilSurf;
+	IDirect3DVertexDeclaration9* prevVDecl = nullptr;
+	IDirect3DSurface9* prevDepthStencilSurf = nullptr;
+	IDirect3DStateBlock9* prevStateBlock = nullptr;
+	IDirect3DTexture9* rgbaBuffer1Tex = nullptr;
+	IDirect3DSurface9* rgbaBuffer1Surf = nullptr;
+	IDirect3DTexture9* rgbaBuffer2Tex = nullptr;
+	IDirect3DSurface9* rgbaBuffer2Surf = nullptr;
+	IDirect3DTexture9* depthBuffer1Tex = nullptr;
+	IDirect3DSurface9* depthBuffer1Surf = nullptr;
+	IDirect3DSurface9* depthStencilSurf = nullptr;
 	IDirect3DSurface9 *pMainRenderTarget = nullptr;
 	IDirect3DSurface9 *pMainDepthStencilSurf = nullptr;
 };
